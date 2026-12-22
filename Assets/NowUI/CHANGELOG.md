@@ -1,3 +1,10 @@
+## [1.24.1](https://github.com/BlenMiner/NowUI/compare/nowui-v1.24.0...nowui-v1.24.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* stop SDF shader from crashing FXC in player builds ([11bed66](https://github.com/BlenMiner/NowUI/commit/11bed66d83fe0b2b500ec406807a9f92a6ad1ef2))
+
 # [1.24.0](https://github.com/BlenMiner/NowUI/compare/nowui-v1.23.2...nowui-v1.24.0) (2026-11-26)
 
 
