@@ -10,6 +10,13 @@
 #include "../../Assets/Shaders/NowUIMask.cginc"
 #include "../../Assets/Shaders/NowUITextGradient.cginc"
 
+// Shader compilers inline every call, so code size is multiplied by each
+// scene, layer, graph and shape call site below. FXC time grows much faster than
+// that size: evaluators called once per case (rotated/unrotated, first/next
+// shape, morph halves, each effect) took minutes per variant and exceeded
+// Unity's shader compiler timeout. Keep one call site inside a loop instead, mark
+// the loop UNITY_LOOP so FXC does not try to unroll it, and sample inside it with
+// an explicit LOD or explicit gradients.
 #define NOW_SDF_MAX_SHAPES 64
 #define NOW_SDF_MAX_LAYERS 16
 
@@ -87,6 +94,11 @@ float4 _SdfUvs[NOW_SDF_MAX_SHAPES];
 float4 _SdfImageUvs[NOW_SDF_MAX_SHAPES];
 float4 _SdfLayerData0[NOW_SDF_MAX_LAYERS];
 float4 _SdfLayerData1[NOW_SDF_MAX_LAYERS];
+
+// Screen derivatives of the evaluated scene position, set by frag for the mip
+// selection of textured fills. Zero samples the top mip.
+static float2 _NowSdfScenePosDx = float2(0.0, 0.0);
+static float2 _NowSdfScenePosDy = float2(0.0, 0.0);
 
 float sdBox(float2 p, float2 b)
 {
@@ -343,6 +355,7 @@ float2 NowSdfGlyphLocalDistancesV2(
     float2 halfSize = size * 0.5;
     float2 glyphUv = local / size + 0.5;
     float boundsDist = sdBox(local, halfSize);
+    float2 distances = 0.0;
 
     if (glyphUv.x < 0.0 || glyphUv.y < 0.0 || glyphUv.x > 1.0 || glyphUv.y > 1.0)
     {
@@ -350,246 +363,124 @@ float2 NowSdfGlyphLocalDistancesV2(
         // that saturated exterior value so ddx/ddy cannot turn the glyph-quad
         // boundary into a false antialiased outline.
         float outsideDistance = 0.5 * max(data2.x, 0.0001) + max(boundsDist, 0.0);
-        return float2(outsideDistance, outsideDistance);
+        distances = float2(outsideDistance, outsideDistance);
+    }
+    else
+    {
+        float2 atlasUv = uvRect.xy + float2(glyphUv.x, 1.0 - glyphUv.y) * uvRect.zw;
+        // Glyph distance pages have no mip chain.
+        float4 msd = tex2Dlod(_MainTex, float4(atlasUv, 0.0, 0.0));
+        distances = (0.5 - NowSdfGlyphSamplesV2(msd, data2.y)) * max(data2.x, 0.0001);
     }
 
-    float2 atlasUv = uvRect.xy + float2(glyphUv.x, 1.0 - glyphUv.y) * uvRect.zw;
-    float4 msd = tex2D(_MainTex, atlasUv);
-    return (0.5 - NowSdfGlyphSamplesV2(msd, data2.y)) * max(data2.x, 0.0001);
+    return distances;
 }
 
-float2 sdGlyphDistances(float2 scenePos, float4 data1, float4 data2, float4 uvRect)
-{
-    return NowSdfGlyphLocalDistancesV2(scenePos - data1.xy, data1.zw, data2, uvRect);
-}
-
-float sdGlyph(float2 scenePos, float4 data1, float4 data2, float4 uvRect)
-{
-    return sdGlyphDistances(scenePos, data1, data2, uvRect).x;
-}
-
-float NowSdfUnrotatedShapeDistanceV2(
+// Resolves the space a node is evaluated in. A rotated node uses unrotated
+// positions relative to its pivot, which avoids rebuilding a large absolute
+// coordinate. The exact zero pair is the canonical identity sentinel and keeps
+// scene positions with a zero pivot, so unrotated nodes gain no extra rounding.
+void NowSdfNodeFrameV2(
     int index,
     float type,
     float4 data1,
     float4 data2,
-    float2 scenePos)
+    float2 scenePos,
+    out float2 localPos,
+    out float2 pivot,
+    out float distanceScale)
 {
-    if (type < 0.5)
-        return length(scenePos - data1.xy) - data1.z;
+    float2 rotation = _SdfShapeMeta[index].zw;
+    float rotationLengthSquared = dot(rotation, rotation);
+    localPos = scenePos;
+    pivot = 0.0;
+    distanceScale = 1.0;
 
-    if (type < 1.5)
-        return sdBox(scenePos - data1.xy, max(data1.zw * 0.5, 0.0001));
-
-    if (type < 2.5)
-        return sdRoundBox(scenePos - data1.xy, max(data1.zw * 0.5, 0.0001), data2);
-
-    if (type < 3.5)
-        return sdEllipse(scenePos - data1.xy, max(data1.zw * 0.5, 0.0001));
-
-    if (type < 4.5)
-        return sdCapsule(scenePos, data1.xy, data1.zw, data2.x);
-
-    if (type < 5.5)
-        return sdGlyph(scenePos, data1, data2, _SdfUvs[index]);
-
-    if (type < 7.5)
+    if (rotationLengthSquared != 0.0)
     {
-        float2 radial = scenePos - data1.xy;
-
-        // A zero rotation vector is the explicit full-turn sentinel. Bypass the
-        // aperture formula so exact and clamped full pies cannot develop a sign seam.
-        if (dot(data2.zw, data2.zw) < 0.5)
-        {
-            if (type < 6.5)
-                return abs(length(radial) - data1.z) - data1.w;
-
-            return length(radial) - data1.z;
-        }
-
-        float2 q = NowSdfRotateRadialV2(radial, data2.zw);
-
-        if (type < 6.5)
-            return NowSdfCappedArcDistanceV2(q, data2.xy, data1.z, data1.w, floor(_SdfShapeMeta[index].y * 0.5));
-
-        return NowSdfPieDistanceV2(q, data2.xy, data1.z);
+        pivot = NowSdfNodePivotV2(type, data1, data2);
+        localPos = NowSdfInverseRotateRelativeV2(
+            scenePos,
+            pivot,
+            rotation,
+            rotationLengthSquared);
+        distanceScale = sqrt(rotationLengthSquared);
     }
-
-    if (type < 8.5)
-    {
-        return NowSdfChamferedBoxDistanceV2(
-            scenePos - data1.xy,
-            max(data1.zw * 0.5, 0.0001),
-            data2.x);
-    }
-
-    if (type < 9.5)
-    {
-        float scale = max(data2.w, 1.17549435e-38);
-        float2 normalizedPosition = (scenePos - data1.xy) / scale;
-        return NowSdfTriangleDistanceV2(
-            normalizedPosition,
-            data1.zw,
-            data2.xy,
-            data2.z) * scale;
-    }
-
-    if (type < 10.5)
-        return NowSdfImageLocalDistanceV2(scenePos - data1.xy, data1.zw, data2, _SdfImageUvs[index]);
-
-    return 100000.0;
-}
-
-float NowSdfRotatedShapeDistanceV2(
-    int index,
-    float type,
-    float4 data1,
-    float4 data2,
-    float2 relativeScenePos,
-    float2 pivot)
-{
-    if (type < 0.5)
-        return length(relativeScenePos) - data1.z;
-
-    if (type < 1.5)
-        return sdBox(relativeScenePos, max(data1.zw * 0.5, 0.0001));
-
-    if (type < 2.5)
-        return sdRoundBox(relativeScenePos, max(data1.zw * 0.5, 0.0001), data2);
-
-    if (type < 3.5)
-        return sdEllipse(relativeScenePos, max(data1.zw * 0.5, 0.0001));
-
-    if (type < 4.5)
-    {
-        return sdCapsule(
-            relativeScenePos,
-            data1.xy - pivot,
-            data1.zw - pivot,
-            data2.x);
-    }
-
-    // Text rotates a run rigidly by moving glyph centers around one shared
-    // CPU-side pivot, then rotating each glyph locally around its moved center.
-    // Keep evaluation pivot-relative to avoid rebuilding a large absolute
-    // coordinate from pivot + relativeScenePos.
-    if (type < 5.5)
-        return NowSdfGlyphLocalDistancesV2(
-            relativeScenePos,
-            data1.zw,
-            data2,
-            _SdfUvs[index]).x;
-
-    if (type < 7.5)
-    {
-        // A zero rotation vector is the explicit full-turn sentinel. Bypass the
-        // aperture formula so exact and clamped full pies cannot develop a sign seam.
-        if (dot(data2.zw, data2.zw) < 0.5)
-        {
-            if (type < 6.5)
-                return abs(length(relativeScenePos) - data1.z) - data1.w;
-
-            return length(relativeScenePos) - data1.z;
-        }
-
-        float2 q = NowSdfRotateRadialV2(relativeScenePos, data2.zw);
-
-        if (type < 6.5)
-            return NowSdfCappedArcDistanceV2(q, data2.xy, data1.z, data1.w, floor(_SdfShapeMeta[index].y * 0.5));
-
-        return NowSdfPieDistanceV2(q, data2.xy, data1.z);
-    }
-
-    if (type < 8.5)
-    {
-        return NowSdfChamferedBoxDistanceV2(
-            relativeScenePos,
-            max(data1.zw * 0.5, 0.0001),
-            data2.x);
-    }
-
-    if (type < 9.5)
-    {
-        float scale = max(data2.w, 1.17549435e-38);
-        float2 normalizedPosition = (relativeScenePos + (pivot - data1.xy)) / scale;
-        return NowSdfTriangleDistanceV2(
-            normalizedPosition,
-            data1.zw,
-            data2.xy,
-            data2.z) * scale;
-    }
-
-    if (type < 10.5)
-        return NowSdfImageLocalDistanceV2(relativeScenePos, data1.zw, data2, _SdfImageUvs[index]);
-
-    return 100000.0;
-}
-
-float2 NowSdfUnrotatedShapeDistancesV2(
-    int index,
-    float type,
-    float4 data1,
-    float4 data2,
-    float2 scenePos)
-{
-    if (type > 4.5 && type < 5.5)
-        return sdGlyphDistances(scenePos, data1, data2, _SdfUvs[index]);
-
-    float distance = NowSdfUnrotatedShapeDistanceV2(index, type, data1, data2, scenePos);
-    return float2(distance, distance);
-}
-
-float2 NowSdfRotatedShapeDistancesV2(
-    int index,
-    float type,
-    float4 data1,
-    float4 data2,
-    float2 relativeScenePos,
-    float2 pivot)
-{
-    if (type > 4.5 && type < 5.5)
-    {
-        return NowSdfGlyphLocalDistancesV2(
-            relativeScenePos,
-            data1.zw,
-            data2,
-            _SdfUvs[index]);
-    }
-
-    float distance = NowSdfRotatedShapeDistanceV2(
-        index,
-        type,
-        data1,
-        data2,
-        relativeScenePos,
-        pivot);
-    return float2(distance, distance);
 }
 
 float2 shapeDistances(int index, float type, float4 data1, float4 data2, float2 scenePos)
 {
-    float2 rotation = _SdfShapeMeta[index].zw;
-    float rotationLengthSquared = dot(rotation, rotation);
+    float2 localPos;
+    float2 pivot;
+    float distanceScale;
+    NowSdfNodeFrameV2(index, type, data1, data2, scenePos, localPos, pivot, distanceScale);
 
-    // The exact zero pair is the canonical identity sentinel. Keep that path on
-    // the original evaluator so unrotated nodes retain their existing arithmetic.
-    if (rotationLengthSquared == 0.0)
-        return NowSdfUnrotatedShapeDistancesV2(index, type, data1, data2, scenePos);
+    // Position relative to the node's anchor: its center, or a triangle's first
+    // point. Text rotates a run rigidly by moving glyph centers around one shared
+    // CPU-side pivot, then rotating each glyph locally around its moved center.
+    float2 p = localPos - (data1.xy - pivot);
+    float2 halfSize = max(data1.zw * 0.5, 0.0001);
+    float2 distances = 100000.0;
 
-    float2 pivot = NowSdfNodePivotV2(type, data1, data2);
-    float2 relativeScenePos = NowSdfInverseRotateRelativeV2(
-        scenePos,
-        pivot,
-        rotation,
-        rotationLengthSquared);
-    return NowSdfRotatedShapeDistancesV2(
-        index,
-        type,
-        data1,
-        data2,
-        relativeScenePos,
-        pivot) *
-        sqrt(rotationLengthSquared);
+    if (type < 0.5)
+    {
+        distances = length(p) - data1.z;
+    }
+    else if (type < 1.5)
+    {
+        distances = sdBox(p, halfSize);
+    }
+    else if (type < 2.5)
+    {
+        distances = sdRoundBox(p, halfSize, data2);
+    }
+    else if (type < 3.5)
+    {
+        distances = sdEllipse(p, halfSize);
+    }
+    else if (type < 4.5)
+    {
+        distances = sdCapsule(localPos, data1.xy - pivot, data1.zw - pivot, data2.x);
+    }
+    else if (type < 5.5)
+    {
+        distances = NowSdfGlyphLocalDistancesV2(p, data1.zw, data2, _SdfUvs[index]);
+    }
+    else if (type < 7.5)
+    {
+        // A zero rotation vector is the explicit full-turn sentinel. Bypass the
+        // aperture formula so exact and clamped full pies cannot develop a sign seam.
+        if (dot(data2.zw, data2.zw) < 0.5)
+        {
+            distances = type < 6.5
+                ? abs(length(p) - data1.z) - data1.w
+                : length(p) - data1.z;
+        }
+        else
+        {
+            float2 q = NowSdfRotateRadialV2(p, data2.zw);
+
+            if (type < 6.5)
+                distances = NowSdfCappedArcDistanceV2(q, data2.xy, data1.z, data1.w, floor(_SdfShapeMeta[index].y * 0.5));
+            else
+                distances = NowSdfPieDistanceV2(q, data2.xy, data1.z);
+        }
+    }
+    else if (type < 8.5)
+    {
+        distances = NowSdfChamferedBoxDistanceV2(p, halfSize, data2.x);
+    }
+    else if (type < 9.5)
+    {
+        float scale = max(data2.w, 1.17549435e-38);
+        distances = NowSdfTriangleDistanceV2(p / scale, data1.zw, data2.xy, data2.z) * scale;
+    }
+    else if (type < 10.5)
+    {
+        distances = NowSdfImageLocalDistanceV2(p, data1.zw, data2, _SdfImageUvs[index]);
+    }
+
+    return distances * distanceScale;
 }
 
 float shapeDistance(int index, float type, float4 data1, float4 data2, float2 scenePos)
@@ -607,160 +498,55 @@ float NowSdfTransformedShapeCodeStepV2(int index, float type, float4 data2)
         : codeStep * sqrt(rotationLengthSquared);
 }
 
-float2 NowSdfRotatedShapeUvV2(
-    float type,
-    float4 data1,
-    float4 data2,
-    float2 relativeScenePos,
-    float2 pivot)
-{
-    float2 minPoint = float2(0.0, 0.0);
-    float2 maxPoint = float2(0.0, 0.0);
-
-    if (type < 0.5)
-    {
-        minPoint = -data1.zz;
-        maxPoint = data1.zz;
-    }
-    else if (type < 3.5)
-    {
-        float2 halfSize = data1.zw * 0.5;
-        minPoint = -halfSize;
-        maxPoint = halfSize;
-    }
-    else if (type < 4.5)
-    {
-        float2 a = data1.xy - pivot;
-        float2 b = data1.zw - pivot;
-        minPoint = min(a, b) - data2.xx;
-        maxPoint = max(a, b) + data2.xx;
-    }
-    else if (type < 7.5)
-    {
-        float extent = type < 6.5 ? data1.z + data1.w : data1.z;
-        minPoint = -float2(extent, extent);
-        maxPoint = float2(extent, extent);
-    }
-    else if (type < 8.5)
-    {
-        float2 halfSize = data1.zw * 0.5;
-        minPoint = -halfSize;
-        maxPoint = halfSize;
-    }
-    else if (type < 9.5)
-    {
-        float scale = max(data2.w, 1.17549435e-38);
-        float2 normalizedPosition = (relativeScenePos + (pivot - data1.xy)) / scale;
-        float2 minNormalized = min(float2(0.0, 0.0), min(data1.zw, data2.xy));
-        float2 maxNormalized = max(float2(0.0, 0.0), max(data1.zw, data2.xy));
-        float2 span = maxNormalized - minNormalized;
-        float2 uv = float2(0.5, 0.5);
-        uv.x = span.x > 0.0
-            ? saturate((normalizedPosition.x - minNormalized.x) / span.x)
-            : 0.5;
-        uv.y = span.y > 0.0
-            ? saturate((normalizedPosition.y - minNormalized.y) / span.y)
-            : 0.5;
-        return float2(uv.x, 1.0 - uv.y);
-    }
-    else if (type < 10.5)
-    {
-        float2 halfSize = data1.zw * 0.5;
-        minPoint = -halfSize;
-        maxPoint = halfSize;
-    }
-    else
-    {
-        return float2(0.5, 0.5);
-    }
-
-    float2 uv = saturate(
-        (relativeScenePos - minPoint) /
-        max(maxPoint - minPoint, 0.0001));
-    return float2(uv.x, 1.0 - uv.y);
-}
-
 float2 shapeUv(int index, float type, float4 data1, float4 data2, float2 scenePos)
 {
-    float2 rotation = _SdfShapeMeta[index].zw;
-    float rotationLengthSquared = dot(rotation, rotation);
+    float2 localPos;
+    float2 pivot;
+    float distanceScale;
+    NowSdfNodeFrameV2(index, type, data1, data2, scenePos, localPos, pivot, distanceScale);
 
-    if (rotationLengthSquared != 0.0)
-    {
-        float2 pivot = NowSdfNodePivotV2(type, data1, data2);
-        float2 relativeScenePos = NowSdfInverseRotateRelativeV2(
-            scenePos,
-            pivot,
-            rotation,
-            rotationLengthSquared);
-        return NowSdfRotatedShapeUvV2(
-            type,
-            data1,
-            data2,
-            relativeScenePos,
-            pivot);
-    }
+    float2 anchor = data1.xy - pivot;
+    float2 uv = float2(0.5, 0.5);
 
-    float2 minPoint = float2(0.0, 0.0);
-    float2 maxPoint = float2(0.0, 0.0);
-
-    if (type < 0.5)
-    {
-        minPoint = data1.xy - data1.zz;
-        maxPoint = data1.xy + data1.zz;
-    }
-    else if (type < 3.5)
-    {
-        float2 halfSize = data1.zw * 0.5;
-        minPoint = data1.xy - halfSize;
-        maxPoint = data1.xy + halfSize;
-    }
-    else if (type < 4.5)
-    {
-        minPoint = min(data1.xy, data1.zw) - data2.xx;
-        maxPoint = max(data1.xy, data1.zw) + data2.xx;
-    }
-    else if (type < 7.5)
-    {
-        float extent = type < 6.5 ? data1.z + data1.w : data1.z;
-        minPoint = data1.xy - float2(extent, extent);
-        maxPoint = data1.xy + float2(extent, extent);
-    }
-    else if (type < 8.5)
-    {
-        float2 halfSize = data1.zw * 0.5;
-        scenePos -= data1.xy;
-        minPoint = -halfSize;
-        maxPoint = halfSize;
-    }
-    else if (type < 9.5)
+    if (type > 8.5 && type < 9.5)
     {
         float scale = max(data2.w, 1.17549435e-38);
-        float2 normalizedPosition = (scenePos - data1.xy) / scale;
+        float2 normalizedPosition = (localPos - anchor) / scale;
         float2 minNormalized = min(float2(0.0, 0.0), min(data1.zw, data2.xy));
         float2 maxNormalized = max(float2(0.0, 0.0), max(data1.zw, data2.xy));
         float2 span = maxNormalized - minNormalized;
-        float2 uv = float2(0.5, 0.5);
-        uv.x = span.x > 0.0
-            ? saturate((normalizedPosition.x - minNormalized.x) / span.x)
-            : 0.5;
-        uv.y = span.y > 0.0
-            ? saturate((normalizedPosition.y - minNormalized.y) / span.y)
-            : 0.5;
-        return float2(uv.x, 1.0 - uv.y);
+
+        if (span.x > 0.0)
+            uv.x = saturate((normalizedPosition.x - minNormalized.x) / span.x);
+
+        if (span.y > 0.0)
+            uv.y = saturate((normalizedPosition.y - minNormalized.y) / span.y);
     }
     else if (type < 10.5)
     {
-        float2 halfSize = data1.zw * 0.5;
-        minPoint = data1.xy - halfSize;
-        maxPoint = data1.xy + halfSize;
-    }
-    else
-    {
-        return float2(0.5, 0.5);
+        // Boxes, ellipses, chamfered boxes, glyphs and images share this extent.
+        float2 extent = data1.zw * 0.5;
+
+        if (type < 0.5)
+            extent = data1.zz;
+        else if (type > 5.5 && type < 6.5)
+            extent = data1.zz + data1.ww;
+        else if (type > 6.5 && type < 7.5)
+            extent = data1.zz;
+
+        float2 minPoint = anchor - extent;
+        float2 maxPoint = anchor + extent;
+
+        if (type > 3.5 && type < 4.5)
+        {
+            float2 end = data1.zw - pivot;
+            minPoint = min(anchor, end) - data2.xx;
+            maxPoint = max(anchor, end) + data2.xx;
+        }
+
+        uv = saturate((localPos - minPoint) / max(maxPoint - minPoint, 0.0001));
     }
 
-    float2 uv = saturate((scenePos - minPoint) / max(maxPoint - minPoint, 0.0001));
     return float2(uv.x, 1.0 - uv.y);
 }
 
@@ -771,18 +557,11 @@ float2 shapeUv(int index, float type, float4 data1, float4 data2, float2 scenePo
 // The ramp stays in the authored color space, like the solid _SdfColors values.
 float4 NowSdfGradientFillV2(int index, float type, float4 data1, float4 data2, float2 scenePos, float encodedRamp)
 {
-    float2 rotation = _SdfShapeMeta[index].zw;
-    float rotationLengthSquared = dot(rotation, rotation);
-
-    if (rotationLengthSquared != 0.0)
-    {
-        float2 pivot = NowSdfNodePivotV2(type, data1, data2);
-        scenePos = pivot + NowSdfInverseRotateRelativeV2(
-            scenePos,
-            pivot,
-            rotation,
-            rotationLengthSquared);
-    }
+    float2 localPos;
+    float2 pivot;
+    float distanceScale;
+    NowSdfNodeFrameV2(index, type, data1, data2, scenePos, localPos, pivot, distanceScale);
+    scenePos = pivot + localPos;
 
     float row = floor(encodedRamp);
     float flags = NowUITextGradientFlags(encodedRamp);
@@ -800,26 +579,38 @@ float4 shapeFill(int index, float type, float4 data1, float4 data2, float2 scene
 {
     float4 color = _SdfColors[index] * tint;
     float encodedRamp = _SdfData0[index].w;
+    bool isImage = type > 9.5 && type < 10.5;
+    bool isGlyph = type > 4.5 && type < 5.5;
 
     if (encodedRamp >= 1.0)
-        return NowSdfGradientFillV2(index, type, data1, data2, scenePos, encodedRamp) * tint;
-
-    // Image nodes sample their own pixels from the scene's color atlas, so
-    // they never compete with text or SetTexture fills for _MainTex.
-    if (type > 9.5 && type < 10.5)
     {
-        float2 imageUv = shapeUv(index, type, data1, data2, scenePos);
-        float2 atlasUv = NowSdfAtlasUvV2(imageUv, _SdfUvs[index], _SdfImageAtlasSize.zw);
-        return tex2Dlod(_SdfImageColor, float4(atlasUv, 0.0, 0.0)) * color;
+        color = NowSdfGradientFillV2(index, type, data1, data2, scenePos, encodedRamp) * tint;
+    }
+    else if (isImage || (!isGlyph && fmod(_SdfShapeMeta[index].y, 2.0) >= 0.5))
+    {
+        float2 uv = shapeUv(index, type, data1, data2, scenePos);
+        float4 uvRect = _SdfUvs[index];
+
+        // Image nodes sample their own pixels from the scene's color atlas, so
+        // they never compete with text or SetTexture fills for _MainTex.
+        if (isImage)
+        {
+            float2 atlasUv = NowSdfAtlasUvV2(uv, uvRect, _SdfImageAtlasSize.zw);
+            color *= tex2Dlod(_SdfImageColor, float4(atlasUv, 0.0, 0.0));
+        }
+        else
+        {
+            float2 uvDx = shapeUv(index, type, data1, data2, scenePos + _NowSdfScenePosDx) - uv;
+            float2 uvDy = shapeUv(index, type, data1, data2, scenePos + _NowSdfScenePosDy) - uv;
+            color *= tex2Dgrad(
+                _MainTex,
+                uvRect.xy + uv * uvRect.zw,
+                uvDx * uvRect.zw,
+                uvDy * uvRect.zw);
+        }
     }
 
-    if ((type > 4.5 && type < 5.5) || fmod(_SdfShapeMeta[index].y, 2.0) < 0.5)
-        return color;
-
-    float2 uv = shapeUv(index, type, data1, data2, scenePos);
-    float4 uvRect = _SdfUvs[index];
-    uv = uvRect.xy + uv * uvRect.zw;
-    return tex2D(_MainTex, uv) * color;
+    return color;
 }
 
 // Blends two straight-alpha fills with weight h on `a`. Color is weighted by
@@ -1055,32 +846,16 @@ void evalGraphFields(
     float morphCodeStep = 0.0;
     float morphEffectCodeStep = 0.0;
 
-    int first = start;
-    float4 data0 = _SdfData0[first];
-    float4 data1 = _SdfData1[first];
-    float4 data2 = _SdfData2[first];
-
-    // Only a group's begin marker can come first; the accumulator and the saved
-    // outer state are then both empty already.
-    if (data0.x < 10.5)
-    {
-        float2 firstDistances = shapeDistances(first, data0.x, data1, data2, scenePos);
-        dist = firstDistances.x;
-        effectDist = useDistinctEffectField ? firstDistances.y : firstDistances.x;
-        fill = shapeFill(first, data0.x, data1, data2, scenePos, tint);
-        codeStep = NowSdfTransformedShapeCodeStepV2(first, data0.x, data2);
-        effectCodeStep = codeStep;
-    }
-
-    for (int localIndex = 1; localIndex < NOW_SDF_MAX_SHAPES; ++localIndex)
+    UNITY_LOOP
+    for (int localIndex = 0; localIndex < NOW_SDF_MAX_SHAPES; ++localIndex)
     {
         if (localIndex >= count)
             break;
 
         int index = start + localIndex;
-        data0 = _SdfData0[index];
-        data1 = _SdfData1[index];
-        data2 = _SdfData2[index];
+        float4 data0 = _SdfData0[index];
+        float4 data1 = _SdfData1[index];
+        float4 data2 = _SdfData2[index];
 
         if (data0.x > 10.5)
         {
@@ -1130,6 +905,18 @@ void evalGraphFields(
         float2 shapeFieldDistances = shapeDistances(index, data0.x, data1, data2, scenePos);
         float4 nextFill = shapeFill(index, data0.x, data1, data2, scenePos, tint);
         float shapeCodeStep = NowSdfTransformedShapeCodeStepV2(index, data0.x, data2);
+
+        // The first shape replaces the empty accumulator whatever its operation.
+        if (localIndex == 0)
+        {
+            dist = shapeFieldDistances.x;
+            effectDist = shapeFieldDistances.y;
+            fill = nextFill;
+            codeStep = shapeCodeStep;
+            effectCodeStep = shapeCodeStep;
+            continue;
+        }
+
         combine(
             dist,
             fill,
@@ -1203,64 +990,48 @@ void evalLayerFields(
     float4 layer0 = _SdfLayerData0[index];
     float4 layer1 = _SdfLayerData1[index];
 
-    if (layer0.w < 0.5)
+    // A morph layer blends two graphs; other layers use only the first.
+    int graphCount = layer0.w < 0.5 ? 1 : 2;
+    float t = saturate(layer1.y);
+
+    UNITY_LOOP
+    for (int graph = 0; graph < 2; ++graph)
     {
+        if (graph >= graphCount)
+            break;
+
+        float graphDist;
+        float graphEffectDist;
+        float4 graphFill;
+        float graphCodeStep;
+        float graphEffectCodeStep;
         evalGraphFields(
-            layer1.z,
+            graph == 0 ? layer1.z : layer1.w,
             scenePos,
             tint,
             useDistinctEffectField,
-            dist,
-            effectDist,
-            fill,
-            codeStep,
-            effectCodeStep);
-        return;
-    }
+            graphDist,
+            graphEffectDist,
+            graphFill,
+            graphCodeStep,
+            graphEffectCodeStep);
 
-    float aDist = 0;
-    float bDist = 0;
-    float aEffectDist = 0;
-    float bEffectDist = 0;
-    float4 aFill = 0;
-    float4 bFill = 0;
-    float aCodeStep = 0;
-    float bCodeStep = 0;
-    float aEffectCodeStep = 0;
-    float bEffectCodeStep = 0;
-    evalGraphFields(
-        layer1.z,
-        scenePos,
-        tint,
-        useDistinctEffectField,
-        aDist,
-        aEffectDist,
-        aFill,
-        aCodeStep,
-        aEffectCodeStep);
-    evalGraphFields(
-        layer1.w,
-        scenePos,
-        tint,
-        useDistinctEffectField,
-        bDist,
-        bEffectDist,
-        bFill,
-        bCodeStep,
-        bEffectCodeStep);
-    float t = saturate(layer1.y);
-    dist = lerp(aDist, bDist, t);
-    fill = NowSdfBlendFillV2(aFill, bFill, 1.0 - t);
-    codeStep = lerp(aCodeStep, bCodeStep, t);
-    if (useDistinctEffectField)
-    {
-        effectDist = lerp(aEffectDist, bEffectDist, t);
-        effectCodeStep = lerp(aEffectCodeStep, bEffectCodeStep, t);
-    }
-    else
-    {
-        effectDist = dist;
-        effectCodeStep = codeStep;
+        if (graph == 0)
+        {
+            dist = graphDist;
+            effectDist = graphEffectDist;
+            fill = graphFill;
+            codeStep = graphCodeStep;
+            effectCodeStep = graphEffectCodeStep;
+        }
+        else
+        {
+            dist = lerp(dist, graphDist, t);
+            effectDist = lerp(effectDist, graphEffectDist, t);
+            fill = NowSdfBlendFillV2(fill, graphFill, 1.0 - t);
+            codeStep = lerp(codeStep, graphCodeStep, t);
+            effectCodeStep = lerp(effectCodeStep, graphEffectCodeStep, t);
+        }
     }
 }
 
@@ -1308,24 +1079,14 @@ void evalGraphDistanceField(
     float morphDist = 100000.0;
     float morphCodeStep = 0.0;
 
-    int first = start;
-    float4 data0 = _SdfData0[first];
-
-    if (data0.x < 10.5)
-    {
-        float4 firstData2 = _SdfData2[first];
-        float2 firstDistances = shapeDistances(first, data0.x, _SdfData1[first], firstData2, scenePos);
-        dist = lerp(firstDistances.x, firstDistances.y, effectField);
-        codeStep = NowSdfTransformedShapeCodeStepV2(first, data0.x, firstData2);
-    }
-
-    for (int localIndex = 1; localIndex < NOW_SDF_MAX_SHAPES; ++localIndex)
+    UNITY_LOOP
+    for (int localIndex = 0; localIndex < NOW_SDF_MAX_SHAPES; ++localIndex)
     {
         if (localIndex >= count)
             break;
 
         int index = start + localIndex;
-        data0 = _SdfData0[index];
+        float4 data0 = _SdfData0[index];
 
         if (data0.x > 10.5)
         {
@@ -1369,6 +1130,14 @@ void evalGraphDistanceField(
         float2 shapeFieldDistances = shapeDistances(index, data0.x, _SdfData1[index], data2, scenePos);
         float shapeDist = lerp(shapeFieldDistances.x, shapeFieldDistances.y, effectField);
         float shapeCodeStep = NowSdfTransformedShapeCodeStepV2(index, data0.x, data2);
+
+        if (localIndex == 0)
+        {
+            dist = shapeDist;
+            codeStep = shapeCodeStep;
+            continue;
+        }
+
         combineDistance(dist, codeStep, shapeDist, shapeCodeStep, data0.y, data0.z);
     }
 }
@@ -1403,21 +1172,36 @@ void evalLayerDistanceField(
     float4 layer0 = _SdfLayerData0[index];
     float4 layer1 = _SdfLayerData1[index];
 
-    if (layer0.w < 0.5)
-    {
-        evalGraphDistanceField(layer1.z, scenePos, effectField, dist, codeStep);
-        return;
-    }
-
-    float aDist = 100000.0;
-    float bDist = 100000.0;
-    float aCodeStep = 0.0;
-    float bCodeStep = 0.0;
-    evalGraphDistanceField(layer1.z, scenePos, effectField, aDist, aCodeStep);
-    evalGraphDistanceField(layer1.w, scenePos, effectField, bDist, bCodeStep);
+    // Morph halves, as in evalLayerFields.
+    int graphCount = layer0.w < 0.5 ? 1 : 2;
     float t = saturate(layer1.y);
-    dist = lerp(aDist, bDist, t);
-    codeStep = lerp(aCodeStep, bCodeStep, t);
+
+    UNITY_LOOP
+    for (int graph = 0; graph < 2; ++graph)
+    {
+        if (graph >= graphCount)
+            break;
+
+        float graphDist;
+        float graphCodeStep;
+        evalGraphDistanceField(
+            graph == 0 ? layer1.z : layer1.w,
+            scenePos,
+            effectField,
+            graphDist,
+            graphCodeStep);
+
+        if (graph == 0)
+        {
+            dist = graphDist;
+            codeStep = graphCodeStep;
+        }
+        else
+        {
+            dist = lerp(dist, graphDist, t);
+            codeStep = lerp(codeStep, graphCodeStep, t);
+        }
+    }
 }
 
 void evalLayerDistance(int index, float2 scenePos, out float dist, out float codeStep)
@@ -1716,16 +1500,13 @@ float4 NOW_SDF_CUSTOM_FINAL_SHADE(
     float edge);
 #endif
 
-// One drop shadow: the scene field evaluated again at an offset, softened and
-// spread. Drawn beneath the fill and the other exterior effects.
-float4 NowSdfDropShadowV2(float2 scenePosBase, float4 shadow, float4 shadowColorValue, float coverage, float fillAlpha, float4 tint)
+// One drop shadow: the scene field evaluated again at an offset (x distance,
+// y code step), softened and spread. Drawn beneath the fill and the other
+// exterior effects.
+float4 NowSdfDropShadowV2(float2 field, float4 shadow, float4 shadowColorValue, float coverage, float fillAlpha, float4 tint)
 {
-    float shadowDist;
-    float shadowCodeStep;
-    evalSceneEffectDistanceAndCodeStep(
-        warpScenePos(scenePosBase - shadow.xy),
-        shadowDist,
-        shadowCodeStep);
+    float shadowDist = field.x;
+    float shadowCodeStep = field.y;
     float shadowPixelWidth = max(
         max(length(float2(ddx(shadowDist), ddy(shadowDist))), shadowCodeStep),
         0.0001);
@@ -1752,6 +1533,8 @@ fixed4 frag(v2f i) : SV_Target
     float2 sceneQuadPos = sourceUv * sceneSize;
     float2 scenePosBase = float2(sceneQuadPos.x, sceneSize.y - sceneQuadPos.y);
     float2 scenePos = warpScenePos(scenePosBase);
+    _NowSdfScenePosDx = ddx(scenePos);
+    _NowSdfScenePosDy = ddy(scenePos);
     float2 meshPos = i.rect.xy + quadPos;
     float2 uiPosition = float2(meshPos.x, -meshPos.y);
     float4 mask = i.mask;
@@ -1806,13 +1589,77 @@ fixed4 frag(v2f i) : SV_Target
         exteriorValidity = exteriorEffectValidity(effectDist, effectCodeStep, effectEdge);
     float4 col = 0.0;
 
+    // Shadows and emboss read the scene field at displaced positions. One loop
+    // serves them all so the evaluator is compiled once; see NOW_SDF_MAX_SHAPES.
+    float2 sceneDx = ddx(scenePosBase);
+    float2 sceneDy = ddy(scenePosBase);
+    float embossStep = max(max(length(sceneDx), length(sceneDy)), 0.0001);
+    float2 shadow2Field = 0.0;
+    float2 shadowField = 0.0;
+    float2 innerField = 0.0;
+    float embossDistX = 0.0;
+    float embossDistY = 0.0;
+
+    UNITY_LOOP
+    for (int fieldIndex = 0; fieldIndex < 5; ++fieldIndex)
+    {
+        bool isEnabled = _SdfEmboss.w > 0.0;
+        float2 offset = float2(embossStep, 0.0);
+        float effectField = 0.0;
+
+        if (fieldIndex == 0)
+        {
+            isEnabled = _SdfShadow2Color.a > 0.0;
+            offset = -_SdfShadow2.xy;
+            effectField = 1.0;
+        }
+        else if (fieldIndex == 1)
+        {
+            isEnabled = _SdfShadowColor.a > 0.0;
+            offset = -_SdfShadow.xy;
+            effectField = 1.0;
+        }
+        else if (fieldIndex == 2)
+        {
+            isEnabled = _SdfInnerShadowColor.a > 0.0;
+            offset = -_SdfInnerShadow.xy;
+            effectField = 1.0;
+        }
+        else if (fieldIndex == 4)
+        {
+            offset = float2(0.0, embossStep);
+        }
+
+        UNITY_BRANCH
+        if (isEnabled)
+        {
+            float2 field;
+            evalSceneDistanceAndCodeStepField(
+                warpScenePos(scenePosBase + offset),
+                effectField,
+                field.x,
+                field.y);
+
+            if (fieldIndex == 0)
+                shadow2Field = field;
+            else if (fieldIndex == 1)
+                shadowField = field;
+            else if (fieldIndex == 2)
+                innerField = field;
+            else if (fieldIndex == 3)
+                embossDistX = field.x;
+            else
+                embossDistY = field.x;
+        }
+    }
+
     // The second shadow (AddShadow) sits beneath the first, like a CSS
     // box-shadow list.
     if (_SdfShadow2Color.a > 0.0)
-        col = alphaOver(col, NowSdfDropShadowV2(scenePosBase, _SdfShadow2, _SdfShadow2Color, coverage, fill.a, i.tint));
+        col = alphaOver(col, NowSdfDropShadowV2(shadow2Field, _SdfShadow2, _SdfShadow2Color, coverage, fill.a, i.tint));
 
     if (_SdfShadowColor.a > 0.0)
-        col = alphaOver(col, NowSdfDropShadowV2(scenePosBase, _SdfShadow, _SdfShadowColor, coverage, fill.a, i.tint));
+        col = alphaOver(col, NowSdfDropShadowV2(shadowField, _SdfShadow, _SdfShadowColor, coverage, fill.a, i.tint));
 
     if (_SdfGlowColor.a > 0.0 && _SdfGlow.x > 0.0)
     {
@@ -1841,13 +1688,6 @@ fixed4 frag(v2f i) : SV_Target
         // through the scene position's derivatives. Screen derivatives of the
         // distance itself average across the medial axis of sharp inside corners
         // in 2x2 pixel blocks, which drew a stair-stepped crease in the bevel.
-        float2 sceneDx = ddx(scenePosBase);
-        float2 sceneDy = ddy(scenePosBase);
-        float embossStep = max(max(length(sceneDx), length(sceneDy)), 0.0001);
-        float embossDistX;
-        float embossDistY;
-        evalSceneDistance(warpScenePos(scenePosBase + float2(embossStep, 0.0)), embossDistX);
-        evalSceneDistance(warpScenePos(scenePosBase + float2(0.0, embossStep)), embossDistY);
         float2 sceneGrad = float2(embossDistX - dist, embossDistY - dist) / embossStep;
         float2 grad = float2(dot(sceneGrad, sceneDx), dot(sceneGrad, sceneDy));
         float2 normal2 = normalize(grad + 0.0001);
@@ -1862,12 +1702,8 @@ fixed4 frag(v2f i) : SV_Target
 
     if (_SdfInnerShadowColor.a > 0.0)
     {
-        float innerDist;
-        float innerCodeStep;
-        evalSceneEffectDistanceAndCodeStep(
-            warpScenePos(scenePosBase - _SdfInnerShadow.xy),
-            innerDist,
-            innerCodeStep);
+        float innerDist = innerField.x;
+        float innerCodeStep = innerField.y;
         float innerPixelWidth = max(
             max(length(float2(ddx(innerDist), ddy(innerDist))), innerCodeStep),
             0.0001);
